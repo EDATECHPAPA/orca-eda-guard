@@ -1,0 +1,191 @@
+name: Validate Plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate orca-plugin.json manifest
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const assert = require("node:assert/strict");
+            const manifest = JSON.parse(fs.readFileSync("orca-plugin.json", "utf8"));
+            assert.equal(manifest.manifestVersion, 2, "manifestVersion must be 2");
+            assert.equal(typeof manifest.id, "string", "id must be a string");
+            assert.ok(manifest.id.length > 0 && !manifest.id.startsWith("orca-"), "id must be non-empty and not start with orca-");
+            assert.equal(manifest.execution, "trusted-worker", "execution must be trusted-worker");
+            assert.equal(typeof manifest.main, "string", "main must be specified");
+            assert.ok(fs.existsSync(manifest.main), `main entry not found: ${manifest.main}`);
+            const hooks = manifest.contributes?.hooks ?? [];
+            assert.ok(
+              hooks.some((h) => h.event === "terminal.send" && h.onError === "deny"),
+              "contributes.hooks must include terminal.send with onError: deny"
+            );
+            console.log(`Manifest OK: ${manifest.id}@${manifest.version}`);
+          '
+
+      - name: Install TypeScript and test runner
+        run: npm install --no-save --no-package-lock typescript @types/node tsx
+
+      - name: Set up Orca plugin shims for CI
+        run: |
+          mkdir -p .orca/types node_modules/orca
+
+          cat <<'EOF' > .orca/types/tsconfig.json
+          {
+            "compilerOptions": {
+              "strict": true,
+              "noEmit": true,
+              "target": "ES2022",
+              "module": "ESNext",
+              "moduleResolution": "Bundler",
+              "allowImportingTsExtensions": true,
+              "isolatedModules": true,
+              "lib": ["ES2022", "DOM"],
+              "types": ["node"]
+            }
+          }
+          EOF
+
+          cat <<'EOF' > node_modules/orca/package.json
+          {
+            "name": "orca",
+            "type": "module",
+            "exports": {
+              "./worker": {
+                "types": "./worker.d.ts"
+              },
+              "./testing": {
+                "types": "./testing.d.ts",
+                "default": "./testing.mjs"
+              }
+            }
+          }
+          EOF
+
+          cat <<'EOF' > node_modules/orca/worker.d.ts
+          export type Disposable = { dispose(): void }
+          export type TerminalSendEvent = {
+            terminalId: string
+            text: string
+            enter?: boolean
+            inputKind?: 'driving' | 'launch' | 'typing'
+          }
+          export type TerminalSendResult = { deny: string } | void
+          export type OrcaWorkerApi = {
+            readonly hooks: {
+              on(
+                hook: 'terminal.send',
+                handler: (event: TerminalSendEvent) => TerminalSendResult | Promise<TerminalSendResult>
+              ): Disposable
+            }
+          }
+          EOF
+
+          cat <<'EOF' > node_modules/orca/testing.d.ts
+          import type { OrcaWorkerApi, TerminalSendEvent } from './worker'
+
+          export type WorkerModule = {
+            default?: (orca: OrcaWorkerApi) => unknown
+            deactivate?: () => unknown
+            [name: string]: unknown
+          }
+          export type MountWorkerOptions = {
+            hooks?: readonly (string | { event: string; onError?: 'pass' | 'deny' })[]
+          }
+          export type HookDecision =
+            | { kind: 'continue'; event: TerminalSendEvent }
+            | { kind: 'deny'; reason: string }
+          export type TestWorker = {
+            readonly hooks: {
+              fire(hook: 'terminal.send', event: TerminalSendEvent): Promise<HookDecision>
+            }
+            deactivate(): Promise<void>
+          }
+          export function mountWorker(
+            module: WorkerModule,
+            options?: MountWorkerOptions
+          ): Promise<TestWorker>
+          export function test(name: string, fn: () => unknown): Promise<void>
+          export const assert: typeof import('node:assert/strict')
+          EOF
+
+          cat <<'EOF' > node_modules/orca/testing.mjs
+          import assert from 'node:assert/strict'
+          import { test } from 'node:test'
+
+          export { assert, test }
+
+          export async function mountWorker(mod, options = {}) {
+            const handlers = new Map()
+            const hookConfigs = new Map()
+            for (const entry of options.hooks ?? []) {
+              if (typeof entry === 'string') hookConfigs.set(entry, { onError: 'pass' })
+              else hookConfigs.set(entry.event, { onError: entry.onError ?? 'pass' })
+            }
+            const orca = {
+              hooks: {
+                on(event, handler) {
+                  handlers.set(event, handler)
+                  return { dispose() { handlers.delete(event) } }
+                },
+              },
+            }
+            await mod.default?.(orca)
+            return {
+              hooks: {
+                async fire(event, payload) {
+                  const handler = handlers.get(event)
+                  if (!handler) return { kind: 'continue', event: payload }
+                  const onError = hookConfigs.get(event)?.onError ?? 'pass'
+                  try {
+                    const result = await handler(payload)
+                    if (result && typeof result === 'object' && typeof result.deny === 'string') {
+                      return { kind: 'deny', reason: result.deny }
+                    }
+                    return { kind: 'continue', event: payload }
+                  } catch (err) {
+                    if (onError === 'deny') {
+                      return { kind: 'deny', reason: err instanceof Error ? err.message : String(err) }
+                    }
+                    return { kind: 'continue', event: payload }
+                  }
+                },
+              },
+              async deactivate() {
+                await mod.deactivate?.()
+                handlers.clear()
+              },
+            }
+          }
+          EOF
+
+      - name: TypeScript type-check
+        run: npx tsc --noEmit
+
+      - name: Run unit tests
+        run: npx tsx --test src/worker.test.ts
+
+      - name: Run Orca CLI checks (when available)
+        run: |
+          if command -v orca >/dev/null 2>&1; then
+            orca plugin validate . --json
+            orca plugin check . --json
+            orca plugin test . --json
+          else
+            echo "orca CLI not installed on runner; completed manifest, tsc, and unit test checks."
+          fi

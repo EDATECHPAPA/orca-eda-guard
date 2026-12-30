@@ -1,10 +1,16 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 
 // A lightweight lexer for common shell syntax, not a shell parser or access control.
-function tokenize(text: string): string[][] {
-  const commands: string[][] = [[]]
+function tokenize(text: string): string[][][] {
+  const pipelines: string[][][] = [[[]]]
   let word = '', started = false, quote = ''
-  const push = () => { if (started) commands[commands.length - 1].push(word); word = ''; started = false }
+  const current = () => {
+    const pipeline = pipelines[pipelines.length - 1]
+    return pipeline[pipeline.length - 1]
+  }
+  const push = () => { if (started) current().push(word); word = ''; started = false }
+  const nextCommand = () => { push(); pipelines[pipelines.length - 1].push([]) }
+  const nextPipeline = () => { push(); pipelines.push([[]]) }
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
     if (c === '\\' && quote !== "'") {
@@ -14,14 +20,22 @@ function tokenize(text: string): string[][] {
     }
     if (quote) { if (c === quote) quote = ''; else word += c; started = true; continue }
     if (c === '"' || c === "'") { quote = c; started = true; continue }
+    if (!started) {
+      const fdRedirect = text.slice(i).match(/^\d+(?:>>!|>>&|>>|>!|>\||>&|>)/)
+      if (fdRedirect) { current().push(fdRedirect[0]); i += fdRedirect[0].length - 1; continue }
+    }
     const redirect = text.slice(i).match(/^(?:&>>|&>|>>&|>>!|>>|>!|>\||>&|>)/)
-    if (redirect) { push(); commands[commands.length - 1].push(redirect[0]); i += redirect[0].length - 1; continue }
-    if (';|&()\n\r'.includes(c)) { push(); commands.push([]); continue }
+    if (redirect) { push(); current().push(redirect[0]); i += redirect[0].length - 1; continue }
+    if (c === '|' && text[i + 1] === '|') { nextPipeline(); i++; continue }
+    if (c === '|' && text[i + 1] === '&') { nextCommand(); i++; continue }
+    if (c === '|') { nextCommand(); continue }
+    if (c === '&' && text[i + 1] === '&') { nextPipeline(); i++; continue }
+    if (';&()\n\r'.includes(c)) { nextPipeline(); continue }
     if (/\s/.test(c)) { push(); continue }
     word += c; started = true
   }
   push()
-  return commands
+  return pipelines
 }
 
 export function inspect(text: string, maxCores = 16): string | undefined {
@@ -31,7 +45,7 @@ export function inspect(text: string, maxCores = 16): string | undefined {
   const blocked = 'EDA Guard: destructive operation targets a protected IC path (/AAPDK, *.oa, golden_*, or configured pattern); choose a safe destination.'
   const name = (s: string) => s.slice(s.lastIndexOf('/') + 1)
   const assignment = (s: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(s)
-  const redirections = new Set(['>', '>>', '>!', '>|', '>&', '>>&', '>>!', '&>', '&>>'])
+  const isRedirection = (s: string) => /^(?:\d*(?:>>!|>>&|>>|>!|>\||>&|>)|&>>|&>)$/.test(s)
   // Return operands and an explicitly selected target directory, allowing options
   // anywhere in the argument list as GNU tools do.
   const operands = (args: string[], valueOptions: Set<string>, shortValues: string, targetFlag: boolean) => {
@@ -61,13 +75,26 @@ export function inspect(text: string, maxCores = 16): string | undefined {
     }
     return { positional, target }
   }
-  const inspectCommand = (words: string[], depth = 0): string | undefined => {
+  const inspectPipelines = (pipelines: string[][][], depth = 0): string | undefined => {
+    for (const pipeline of pipelines) {
+      const pipedProtected: string[] = []
+      for (const words of pipeline) {
+        const result = inspectCommand(words, depth, pipedProtected)
+        if (result) return result
+        for (const w of words) {
+          if (protectedPath(w) && !pipedProtected.includes(w)) pipedProtected.push(w)
+        }
+      }
+    }
+    return undefined
+  }
+  const inspectCommand = (words: string[], depth = 0, pipedProtected: string[] = []): string | undefined => {
     if (!words.length || depth > 6) return undefined
     for (let i = 0; i < words.length; i++) {
-      if (redirections.has(words[i]) && words[i + 1] && protectedPath(words[i + 1])) return blocked
+      if (isRedirection(words[i]) && words[i + 1] && protectedPath(words[i + 1])) return blocked
     }
     // Redirections are not command operands.
-    words = words.filter((w, i) => !redirections.has(w) && !(i > 0 && redirections.has(words[i - 1])))
+    words = words.filter((w, i) => !isRedirection(w) && !(i > 0 && isRedirection(words[i - 1])))
     let index = 0
     while (index < words.length) {
       if (assignment(words[index])) { index++; continue }
@@ -89,13 +116,33 @@ export function inspect(text: string, maxCores = 16): string | undefined {
     const cmd = name(words[index]), args = words.slice(index + 1)
     if ((cmd === 'sh' || cmd === 'bash' || cmd === 'csh' || cmd === 'tcsh') && args.includes('-c')) {
       const script = args[args.indexOf('-c') + 1]
-      if (script) for (const segment of tokenize(script)) { const result = inspectCommand(segment, depth + 1); if (result) return result }
+      if (script) {
+        const result = inspectPipelines(tokenize(script), depth + 1)
+        if (result) return result
+      }
     }
     if (cmd === 'xargs') {
       let i = 0
+      let replaceStr: string | undefined
       const valueFlags = new Set(['-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '-n', '-P', '-s'])
-      while (i < args.length && args[i].startsWith('-')) { const flag = args[i++]; if (flag === '--') break; if (valueFlags.has(flag)) i++ }
-      return inspectCommand(args.slice(i), depth + 1)
+      while (i < args.length && args[i].startsWith('-')) {
+        const flag = args[i++]
+        if (flag === '--') break
+        if (flag === '-I') { replaceStr = args[i++]; continue }
+        if (flag.startsWith('-I') && flag.length > 2) { replaceStr = flag.slice(2); continue }
+        if (flag === '-i' || flag === '--replace') { replaceStr = '{}'; continue }
+        if (flag.startsWith('--replace=')) { replaceStr = flag.slice('--replace='.length) || '{}'; continue }
+        if (valueFlags.has(flag)) i++
+      }
+      let sub = args.slice(i)
+      if (pipedProtected.length && sub.length) {
+        if (replaceStr && sub.some(w => w.includes(replaceStr!))) {
+          sub = sub.map(w => w.includes(replaceStr!) ? w.split(replaceStr!).join(pipedProtected[0]) : w)
+        } else {
+          sub = [...sub, ...pipedProtected]
+        }
+      }
+      return inspectCommand(sub, depth + 1)
     }
     if (cmd === 'bsub') {
       const takesValue = new Set(['-oo', '-eo', '-o', '-e', '-i', '-gpu', '-c', '-env', '-k', '-f', '-E', '-Ep', '-b', '-t', '-Lp', '-q', '-J', '-M', '-R', '-W', '-P', '-G', '-m', '-w', '-cwd', '-sp', '-g', '-sla', '-app', '-L', '-U', '-hostfile', '-data', '-network', '-u', '-a'])
@@ -159,11 +206,7 @@ export function inspect(text: string, maxCores = 16): string | undefined {
     } else if (['rm', 'chmod', 'chown', 'truncate', 'dd', 'unlink', 'shred', 'rmdir', 'tee', 'gzip', 'gunzip'].includes(cmd) && args.some(protectedPath)) return blocked
     return undefined
   }
-  for (const words of tokenize(text)) {
-    const result = inspectCommand(words)
-    if (result) return result
-  }
-  return undefined
+  return inspectPipelines(tokenize(text))
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
