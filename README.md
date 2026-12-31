@@ -13,6 +13,8 @@ The hook is configured with `onError: "deny"` so worker exceptions, invalid conf
 
 The path rule checks common destructive commands — including `rm`, `mv`, `chmod`, `chown`, `truncate`, `dd`, `cp`, `install`, `ln`, `rsync`, `tar` (write/extract), `gzip`/`gunzip`, `unlink`, `shred`, `rmdir`, `find -delete`/`-exec`/`-execdir`/`-ok`, `xargs` (including piped paths from upstream commands), `tee`, in-place `sed`, `git clean`/`reset`/`rm`/`mv`/`checkout`/`restore`, and output/fd redirections (`>`, `>>`, `2>`, etc.).
 
+For piped `xargs`, protected paths remain protected through unknown transforms. A literal `printf` followed by a single literal `sed` substitution is recognized when it rewrites the complete input to a safe path; more complex rewrites are treated conservatively.
+
 - Copy and sync commands (`cp`, `install`, `ln`, `rsync`) inspect their destination so copying *from* a protected PDK into a local work directory remains allowed.
 - Move commands (`mv`, `rsync --remove-source-files`) inspect both source and destination.
 - `python -c` referencing a protected path and non-literal `bsub -n` values (e.g. `$CORES`) are conservatively denied because their runtime effect cannot be verified statically.

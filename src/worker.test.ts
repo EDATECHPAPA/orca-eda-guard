@@ -1,5 +1,10 @@
+import { readFileSync } from 'node:fs'
 import { assert, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
+
+test('manifest declares the 0.2.0 release', () => {
+  assert.equal(JSON.parse(readFileSync('orca-plugin.json', 'utf8')).version, '0.2.0')
+})
 
 const send = (text: string) => ({ terminalId: 't1', text, enter: true, inputKind: 'driving' as const })
 
@@ -86,6 +91,14 @@ test('handles pipelines, find -exec, and xargs edge cases', () => {
     'find /AAPDK -type f -ok rm {} \\;',
     'find . -name "*.oa" -delete',
     'find golden_ref -exec mv {} ./tmp/ \\;',
+    'find /AAPDK | xargs rm',
+    'ls /AAPDK/*.oa | xargs rm',
+    'printf /AAPDK/file | xargs rm',
+    'printf /AAPDK/file | sed s@/AAPDK/file@/AAPDK/other@ | xargs rm',
+    'printf /AAPDK/file | sed s@/AAPDK/file@./work/file@p | xargs rm',
+    'printf /AAPDK/file /AAPDK/other | sed s@/AAPDK/file@./work/file@ | xargs rm',
+    'find /AAPDK | sed s@/AAPDK/file@./work/file@ | xargs rm',
+    'printf /AAPDK/file | sed s@/AAPDK/file@./work/file@ | xargs rm /AAPDK/other',
     'find /AAPDK -name "*.oa" | xargs rm -f',
     'find /AAPDK -print0 | xargs -0 rm -rf',
     'find /AAPDK -name "*.oa" | grep top | xargs -r chmod 777',
@@ -109,6 +122,7 @@ test('handles pipelines, find -exec, and xargs edge cases', () => {
     'find ./work -name "*.tmp" -delete',
     'find ./work -name "*.log" -exec rm -f {} +',
     'find ./work -name "*.log" | xargs rm -f',
+    'printf /AAPDK/file | sed s@/AAPDK/file@./work/file@ | xargs rm',
     'ls /AAPDK || rm ./work/tmp.log',
     'ls /AAPDK && rm ./work/tmp.log',
   ]
