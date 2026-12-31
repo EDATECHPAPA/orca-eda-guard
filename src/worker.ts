@@ -78,9 +78,22 @@ export function inspect(text: string, maxCores = 16): string | undefined {
   const inspectPipelines = (pipelines: string[][][], depth = 0): string | undefined => {
     for (const pipeline of pipelines) {
       const pipedProtected: string[] = []
-      for (const words of pipeline) {
+      for (let stage = 0; stage < pipeline.length; stage++) {
+        const words = pipeline[stage]
         const result = inspectCommand(words, depth, pipedProtected)
         if (result) return result
+        // Only discard provenance when the entire input and rewrite are known.
+        // Anything involving shell expansion, regex syntax, sed flags, multiple
+        // inputs, or an unknown producer keeps the conservative protection.
+        const producer = pipeline[0]
+        const rewrite = words.length === 2 && words[0] === 'sed'
+          ? words[1].match(/^s@([A-Za-z0-9_/-]+)@([A-Za-z0-9_./-]+)@$/)
+          : null
+        if (stage === 1 && producer.length === 2 && producer[0] === 'printf' &&
+            rewrite && producer[1] === rewrite[1] && !protectedPath(rewrite[2])) {
+          pipedProtected.length = 0
+          continue
+        }
         for (const w of words) {
           if (protectedPath(w) && !pipedProtected.includes(w)) pipedProtected.push(w)
         }
