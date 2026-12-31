@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs'
 import { assert, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 
-test('manifest declares the 0.2.0 release', () => {
-  assert.equal(JSON.parse(readFileSync('orca-plugin.json', 'utf8')).version, '0.2.0')
+test('manifest declares the 0.2.1 release', () => {
+  assert.equal(JSON.parse(readFileSync('orca-plugin.json', 'utf8')).version, '0.2.1')
 })
 
 const send = (text: string) => ({ terminalId: 't1', text, enter: true, inputKind: 'driving' as const })

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "eda-guard",
   "name": "EDA Guard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Refuses dangerous commands sent to terminals.",
   "engines": {
     "orca": ">=1.4.248"
